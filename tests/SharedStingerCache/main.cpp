@@ -33,14 +33,44 @@ struct Player {
     mp_cache_t cache{};
     std::atomic<bool> ready{false};
     std::atomic<int> video{0}, audio{0};
+    mp_cache_t *reference = nullptr;
+    std::atomic<bool> exact{true};
+    std::atomic<bool> exactAudio{true};
     Player(const char *path, bool share = true, int speed = 100) {
         mp_media_info info{};
         info.path = path; info.speed = speed; info.is_local_file = true;
         info.full_decode = true; info.share_cache = share; info.request_preload = true;
         info.opaque = this;
         info.v_preload_cb = [](void *p, obs_source_frame *) { static_cast<Player *>(p)->ready.store(true); };
-        info.v_cb = [](void *p, obs_source_frame *) { ++static_cast<Player *>(p)->video; };
-        info.a_cb = [](void *p, obs_source_audio *) { ++static_cast<Player *>(p)->audio; };
+        info.v_cb = [](void *p, obs_source_frame *f) {
+            auto *player = static_cast<Player *>(p);
+            if (player->reference) {
+                const auto &expected = player->reference->video_frames.array[player->cache.next_v_idx];
+                uint32_t heights[MAX_AV_PLANES]{};
+                for (size_t plane = 0; plane < MAX_AV_PLANES; ++plane)
+                    heights[plane] = f->data[plane] ? mp_cache_plane_height(f->format, f->height, plane) : 0;
+                if (f->width != expected.width || f->height != expected.height || f->format != expected.format)
+                    player->exact = false;
+                for (size_t plane = 0; plane < MAX_AV_PLANES; ++plane)
+                    for (uint32_t y = 0; y < heights[plane]; ++y)
+                        if (std::memcmp(f->data[plane] + y*f->linesize[plane], expected.data[plane] + y*expected.linesize[plane], expected.linesize[plane]))
+                            player->exact = false;
+            }
+            ++player->video;
+        };
+        info.a_cb = [](void *p, obs_source_audio *audio) {
+            auto *player = static_cast<Player *>(p);
+            if (player->reference) {
+                const auto &expected = player->reference->audio_segments.array[player->cache.next_a_idx];
+                if (audio->frames != expected.frames || audio->format != expected.format || audio->speakers != expected.speakers)
+                    player->exactAudio = false;
+                const size_t planes = get_audio_planes(audio->format, audio->speakers);
+                const size_t bytes = get_total_audio_size(audio->format, audio->speakers, audio->frames) / planes;
+                for (size_t i = 0; i < planes; ++i)
+                    if (std::memcmp(audio->data[i], expected.data[i], bytes)) player->exactAudio = false;
+            }
+            ++player->audio;
+        };
         check(mp_cache_init(&cache, &info), "Open preload player");
         mp_cache_preload_frame(&cache);
     }
@@ -66,21 +96,31 @@ int main(int argc, char **argv)
     }
     std::printf("CACHE: %zu video frames, %zu audio segments; five players, one decoded allocation.\n",
         first->cache.video_frames.num, first->cache.audio_segments.num);
-    uint64_t decodedBytes = 0;
+    uint64_t decodedBytes = 0, retainedBytes = 0;
     for (size_t i = 0; i < first->cache.video_frames.num; ++i) {
         const auto &frame = first->cache.video_frames.array[i];
-        size_t last = 0;
-        for (size_t plane = 1; plane < MAX_AV_PLANES; ++plane) if (frame.data[plane]) last = plane;
-        const bool halfHeight = last > 0 && (frame.format == VIDEO_FORMAT_I420 || frame.format == VIDEO_FORMAT_I010 ||
-            frame.format == VIDEO_FORMAT_NV12 || frame.format == VIDEO_FORMAT_P010);
-        const auto height = halfHeight ? (frame.height + 1) / 2 : frame.height;
-        decodedBytes += (frame.data[last] - frame.data[0]) + uint64_t(height) * frame.linesize[last];
+        const auto &packed = first->cache.compressed_frames.array[i];
+        uint32_t heights[MAX_AV_PLANES]{};
+        for (size_t plane = 0; plane < MAX_AV_PLANES; ++plane)
+            heights[plane] = mp_cache_plane_height(frame.format, frame.height, plane);
+        size_t bytes = packed.raw_size;
+        if (!packed.data) {
+            size_t last = 0;
+            for (size_t plane = 1; plane < MAX_AV_PLANES; ++plane) if (frame.data[plane]) last = plane;
+            bytes = (frame.data[last] - frame.data[0]) + uint64_t(heights[last])*frame.linesize[last];
+        }
+        decodedBytes += bytes;
+        retainedBytes += packed.data ? packed.size : bytes;
     }
-    std::printf("VIDEO MEMORY: %.1f MiB per decoded copy; five private copies %.1f MiB; shared %.1f MiB; saving %.1f MiB.\n",
-        decodedBytes/1048576.0, decodedBytes*5/1048576.0, decodedBytes/1048576.0, decodedBytes*4/1048576.0);
+    std::printf("VIDEO MEMORY: %.1f MiB raw; %.1f MiB retained losslessly.\n", decodedBytes/1048576.0, retainedBytes/1048576.0);
+    auto reference = std::make_unique<Player>(argv[1], false);
+    reference->awaitReady();
+    first->reference = &reference->cache;
+    second->reference = &reference->cache;
     const auto originalTimestamp = first->cache.video_frames.array[0].timestamp;
     mp_cache_play(&first->cache, true); mp_cache_play(&second->cache, true);
     check(waitFor([&] { return first->video >= 3 && second->video >= 3; }), "Players deliver video independently");
+    check(waitFor([&] { return first->video >= int(first->cache.video_frames.num) && second->video >= int(second->cache.video_frames.num); }), "Every frame of the clip plays from the compressed cache");
     if (first->cache.has_audio)
         check(waitFor([&] { return first->audio >= 3 && second->audio >= 3; }), "Shared audio is delivered by independent players");
     mp_cache_play_pause(&first->cache, true);
@@ -89,11 +129,14 @@ int main(int argc, char **argv)
     mp_cache_seek(&second->cache, 0);
     check(waitFor([&] { return second->video > before + 6; }), "Seek resumes cached playback");
     check(second->cache.video_frames.array[0].timestamp == originalTimestamp, "Playback does not mutate shared timestamps");
+    check(first->exact && second->exact, "Playback pixels and alpha match uncompressed decoding exactly");
+    if (first->cache.has_audio)
+        check(first->exactAudio && second->exactAudio, "Delivered audio samples match uncompressed decoding exactly");
     first.reset();
     const int after = second->video.load();
     check(waitFor([&] { return second->video > after + 3; }), "Destroying original owner preserves remaining playback");
     mp_cache_stop(&second->cache);
-    second.reset(); third.reset(); fourth.reset(); fifth.reset();
+    second.reset(); third.reset(); fourth.reset(); fifth.reset(); reference.reset();
     {
         Player normal(argv[1], false); normal.awaitReady();
         Player shared(argv[1]); shared.awaitReady();

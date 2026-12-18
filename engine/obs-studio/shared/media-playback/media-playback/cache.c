@@ -19,6 +19,13 @@
 #include <util/dstr.h>
 #include <sys/stat.h>
 #include <libavutil/hash.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <compressapi.h>
+#else
+#include <zstd.h>
+#endif
+#include <media-io/video-frame.h>
 
 #include "media-playback.h"
 #include "cache.h"
@@ -44,11 +51,56 @@ struct mp_shared_cache {
 	size_t refs;
 	DARRAY(struct obs_source_frame) video_frames;
 	DARRAY(struct obs_source_audio) audio_segments;
+	DARRAY(struct mp_compressed_frame) compressed_frames;
 	int64_t final_v_duration, final_a_duration, start_time, media_duration;
 	bool has_video, has_audio;
 };
 static pthread_mutex_t shared_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct mp_shared_cache *shared_caches;
+
+/* Use the Windows compression service without introducing a static CRT
+ * archive into the plugin that also owns recording audio encoders. */
+static uint8_t *compress_frame(mp_cache_t *c, const uint8_t *data, size_t bytes, size_t *size)
+{
+#ifdef _WIN32
+	if (!c->compressor && !CreateCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, NULL,
+					       (PCOMPRESSOR_HANDLE)&c->compressor))
+		return NULL;
+	SIZE_T capacity = 0;
+	Compress(c->compressor, data, bytes, NULL, 0, &capacity);
+	if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || !capacity)
+		return NULL;
+	uint8_t *buffer = bmalloc(capacity);
+	if (!Compress(c->compressor, data, bytes, buffer, capacity, size)) {
+		bfree(buffer);
+		return NULL;
+	}
+#else
+	size_t capacity = ZSTD_compressBound(bytes);
+	uint8_t *buffer = bmalloc(capacity);
+	*size = ZSTD_compress(buffer, capacity, data, bytes, 1);
+	if (ZSTD_isError(*size)) {
+		bfree(buffer);
+		return NULL;
+	}
+#endif
+	return buffer;
+}
+
+static bool decompress_frame(mp_cache_t *c, uint8_t *out, const struct mp_compressed_frame *packed)
+{
+#ifdef _WIN32
+	if (!c->decompressor && !CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, NULL,
+						   (PDECOMPRESSOR_HANDLE)&c->decompressor))
+		return false;
+	SIZE_T size = 0;
+	return Decompress(c->decompressor, packed->data, packed->size, out, packed->raw_size, &size) &&
+	       size == packed->raw_size;
+#else
+	size_t size = ZSTD_decompress(out, packed->raw_size, packed->data, packed->size);
+	return !ZSTD_isError(size) && size == packed->raw_size;
+#endif
+}
 
 static char *shared_cache_key(const struct mp_media_info *info)
 {
@@ -98,6 +150,9 @@ static void shared_cache_release(struct mp_shared_cache *shared)
 			obs_source_frame_free(&shared->video_frames.array[i]);
 		for (size_t i = 0; i < shared->audio_segments.num; i++)
 			bfree((void *)shared->audio_segments.array[i].data[0]);
+		for (size_t i = 0; i < shared->compressed_frames.num; i++)
+			bfree(shared->compressed_frames.array[i].data);
+		da_free(shared->compressed_frames);
 		da_free(shared->video_frames);
 		da_free(shared->audio_segments);
 		bfree(shared->key);
@@ -227,6 +282,7 @@ static bool mp_cache_decode_shared(mp_cache_t *c)
 		mp_media_free(&c->m);
 		c->video_frames.da = entry->video_frames.da;
 		c->audio_segments.da = entry->audio_segments.da;
+		c->compressed_frames.da = entry->compressed_frames.da;
 		c->final_v_duration = entry->final_v_duration;
 		c->final_a_duration = entry->final_a_duration;
 		c->start_time = entry->start_time;
@@ -239,11 +295,29 @@ static bool mp_cache_decode_shared(mp_cache_t *c)
 			pthread_mutex_unlock(&shared_mutex);
 			return false;
 		}
+		size_t retained = 0, raw = 0;
+		for (size_t i = 0; i < c->video_frames.num; i++) {
+			struct obs_source_frame *frame = &c->video_frames.array[i];
+			struct mp_compressed_frame *packed = &c->compressed_frames.array[i];
+			size_t bytes = packed->raw_size;
+			if (!packed->data) {
+				size_t last = 0;
+				for (size_t plane = 1; plane < MAX_AV_PLANES; plane++)
+					if (frame->data[plane]) last = plane;
+				bytes = (size_t)(frame->data[last] - frame->data[0]) +
+					(size_t)mp_cache_plane_height(frame->format, frame->height, last) * frame->linesize[last];
+			}
+			raw += bytes;
+			retained += packed->data ? packed->size : bytes;
+		}
+		blog(LOG_INFO, "[stinger cache] %s: %.1f MiB raw, %.1f MiB retained losslessly (%zu frames)",
+		     c->path, raw / 1048576.0, retained / 1048576.0, c->video_frames.num);
 		entry = bzalloc(sizeof(*entry));
 		entry->key = bstrdup(c->shared_key);
 		entry->refs = 1;
 		entry->video_frames.da = c->video_frames.da;
 		entry->audio_segments.da = c->audio_segments.da;
+		entry->compressed_frames.da = c->compressed_frames.da;
 		entry->final_v_duration = c->final_v_duration;
 		entry->final_a_duration = c->final_a_duration;
 		entry->start_time = c->start_time;
@@ -349,6 +423,29 @@ static inline void calc_next_a_ts(mp_cache_t *c, struct obs_source_audio *audio)
 	c->next_a_ts += offset;
 }
 
+/* Keep the first frame immediately available; other shared stinger frames
+ * expand into a single private playback buffer. Decoded pixels remain exact. */
+static bool cached_video_frame(mp_cache_t *c, size_t index, struct obs_source_frame *out)
+{
+	*out = c->video_frames.array[index];
+	struct mp_compressed_frame *packed = &c->compressed_frames.array[index];
+	if (!packed->data)
+		return true;
+	struct obs_source_frame *buffer = &c->playback_frame;
+	if (!buffer->data[0] || buffer->width != out->width || buffer->height != out->height ||
+	    buffer->format != out->format) {
+		obs_source_frame_free(buffer);
+		obs_source_frame_init(buffer, out->format, out->width, out->height);
+	}
+	if (!decompress_frame(c, buffer->data[0], packed)) {
+		blog(LOG_ERROR, "[stinger cache] Lossless frame decompression failed");
+		return false;
+	}
+	memcpy(out->data, buffer->data, sizeof(out->data));
+	memcpy(out->linesize, buffer->linesize, sizeof(out->linesize));
+	return true;
+}
+
 static void mp_cache_next_video(mp_cache_t *c, bool preload)
 {
 	/* eof check */
@@ -359,14 +456,17 @@ static void mp_cache_next_video(mp_cache_t *c, bool preload)
 	}
 
 	struct obs_source_frame *frame = &c->video_frames.array[c->next_v_idx];
-	struct obs_source_frame dup = *frame;
+	/* Audio shares this playback thread. Do not expand a large video frame
+	 * on audio-only wakeups while its presentation time is still in future. */
+	if (!preload && !mp_media_can_play_video(c))
+		return;
+	struct obs_source_frame dup;
+	if (!cached_video_frame(c, c->next_v_idx, &dup))
+		return;
 
 	dup.timestamp = c->base_ts + dup.timestamp - c->start_ts + c->play_sys_ts - base_sys_ts;
 
 	if (!preload) {
-		if (!mp_media_can_play_video(c))
-			return;
-
 		if (c->v_cb)
 			c->v_cb(c->opaque, &dup);
 
@@ -589,12 +689,37 @@ static void fill_video(void *data, struct obs_source_frame *frame)
 	struct obs_source_frame dup;
 
 	obs_source_frame_init(&dup, frame->format, frame->width, frame->height);
+	/* Include alignment gaps, initializing them to avoid retaining allocator contents. */
+	uint32_t heights[MAX_AV_PLANES] = {0};
+	for (size_t i = 0; i < MAX_AV_PLANES; i++)
+		heights[i] = mp_cache_plane_height(dup.format, dup.height, i);
+	size_t last = 0;
+	for (size_t i = 1; i < MAX_AV_PLANES; i++)
+		if (dup.data[i]) last = i;
+	size_t bytes = (size_t)(dup.data[last] - dup.data[0]) + (size_t)heights[last] * dup.linesize[last];
+	memset(dup.data[0], 0, bytes);
 	obs_source_frame_copy(&dup, frame);
 
 	dup.timestamp = frame->timestamp;
 
 	c->final_v_duration = c->m.v.last_duration;
 
+	struct mp_compressed_frame packed = {0};
+	if (c->shared_key && c->video_frames.num > 0 && bytes > 0) {
+		size_t size = 0;
+		uint8_t *compressed = compress_frame(c, dup.data[0], bytes, &size);
+		/* Incompressible frames retain the normal representation. */
+		if (compressed && size < bytes * 3 / 4) {
+			packed.data = brealloc(compressed, size);
+			packed.size = size;
+			packed.raw_size = bytes;
+			bfree(dup.data[0]);
+			memset(dup.data, 0, sizeof(dup.data));
+		} else {
+			bfree(compressed);
+		}
+	}
+	da_push_back(c->compressed_frames, &packed);
 	da_push_back(c->video_frames, &dup);
 }
 
@@ -728,6 +853,7 @@ void mp_cache_free(mp_cache_t *c)
 		shared_cache_release(c->shared);
 		da_init(c->video_frames);
 		da_init(c->audio_segments);
+		da_init(c->compressed_frames);
 	}
 	for (size_t i = 0; i < c->video_frames.num; i++) {
 		struct obs_source_frame *f = &c->video_frames.array[i];
@@ -737,6 +863,14 @@ void mp_cache_free(mp_cache_t *c)
 		struct obs_source_audio *a = &c->audio_segments.array[i];
 		bfree((void *)a->data[0]);
 	}
+	for (size_t i = 0; i < c->compressed_frames.num; i++)
+		bfree(c->compressed_frames.array[i].data);
+	da_free(c->compressed_frames);
+	obs_source_frame_free(&c->playback_frame);
+#ifdef _WIN32
+	if (c->compressor) CloseCompressor(c->compressor);
+	if (c->decompressor) CloseDecompressor(c->decompressor);
+#endif
 	da_free(c->video_frames);
 	da_free(c->audio_segments);
 

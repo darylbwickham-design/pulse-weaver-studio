@@ -22,6 +22,20 @@
 
 #include "media.h"
 
+static inline uint32_t mp_cache_plane_height(enum video_format format, uint32_t height, size_t plane)
+{
+	if ((plane == 1 || plane == 2) &&
+	    (format == VIDEO_FORMAT_I420 || format == VIDEO_FORMAT_I010 || format == VIDEO_FORMAT_I40A ||
+	     format == VIDEO_FORMAT_NV12 || format == VIDEO_FORMAT_P010))
+		return (height + 1) / 2;
+	return height;
+}
+
+struct mp_compressed_frame {
+	uint8_t *data;
+	size_t size, raw_size;
+};
+
 struct mp_cache {
 	mp_video_cb v_preload_cb;
 	mp_video_cb v_seek_cb;
@@ -53,6 +67,9 @@ struct mp_cache {
 
 	DARRAY(struct obs_source_frame) video_frames;
 	DARRAY(struct obs_source_audio) audio_segments;
+	DARRAY(struct mp_compressed_frame) compressed_frames;
+	struct obs_source_frame playback_frame;
+	void *compressor, *decompressor;
 	char *shared_key;
 	struct mp_shared_cache *shared;
 

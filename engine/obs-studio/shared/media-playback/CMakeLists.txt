@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.28...3.30)
 
+if(NOT WIN32)
+  find_package(zstd CONFIG REQUIRED)
+endif()
+
 find_package(FFmpeg REQUIRED avcodec avdevice avutil avformat)
 
 add_library(media-playback INTERFACE)
@@ -22,3 +26,8 @@ target_sources(
 target_include_directories(media-playback INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 
 target_link_libraries(media-playback INTERFACE FFmpeg::avcodec FFmpeg::avdevice FFmpeg::avutil FFmpeg::avformat)
+if(WIN32)
+  target_link_libraries(media-playback INTERFACE cabinet)
+else()
+  target_link_libraries(media-playback INTERFACE zstd::libzstd_static)
+endif()
