@@ -1,0 +1,13 @@
+{
+  "title": "Co-working",
+  "byline": "with Astra",
+  "topicLabel": "On the desk",
+  "topic": "Building stream overlays",
+  "clockLabel": "Local time",
+  "showClock": true,
+  "accent": "#ffc6b1",
+  "clockAccent": "#ffb09d",
+  "orbitSeconds": 15,
+  "animate": true,
+  "starSeed": 842
+}

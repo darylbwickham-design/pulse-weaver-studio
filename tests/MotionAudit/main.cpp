@@ -135,6 +135,83 @@ static void wizardOverlayPolicyTests()
 }
 
 struct PulseMotionEngineTestAccess {
+	static void liveEdit()
+	{
+		QTemporaryDir dir;
+		const auto path = dir.filePath("pulseweaver-motion-actions.json");
+		OBSSceneAutoRelease scene = obs_scene_create("PW Edit fixture");
+		OBSSourceAutoRelease sa = obs_source_create("dshow_input", "Inert A", nullptr, nullptr);
+		OBSSourceAutoRelease sb = obs_source_create("dshow_input", "Inert B", nullptr, nullptr);
+		OBSSourceAutoRelease sn = obs_source_create("dshow_input", "New video", nullptr, nullptr);
+		auto *a = obs_scene_add(scene, sa);
+		auto *b = obs_scene_add(scene, sb);
+		auto target = [](obs_sceneitem_t *i, int order) {
+			auto *source = obs_sceneitem_get_source(i);
+			return QJsonObject{{"container", "PW Edit fixture"}, {"itemId", QString::number(obs_sceneitem_get_id(i))},
+				{"source", obs_source_get_name(source)}, {"sourceUuid", obs_source_get_uuid(source)},
+				{"transform", QJsonObject{{"order", order}, {"visible", true}, {"positionX", 60 + order}}}};
+		};
+		QJsonObject look{{"id", "one"}, {"name", "Old Look"}, {"kind", "layout"}, {"policy", "current"},
+			{"container", "PW Edit fixture"}, {"stage", "PW Edit fixture"}, {"durationMs", 0},
+			{"items", QJsonArray{target(a, 1), target(b, 0)}}};
+		auto other = look;
+		other["id"] = "two";
+		other["name"] = "Other Look";
+		other["durationMs"] = 1500;
+		QFile f(path);
+		check(f.open(QIODevice::WriteOnly), "create live-edit fixture");
+		f.write(QJsonDocument(QJsonObject{{"version", 1}, {"actions", QJsonArray{look, other}}}).toJson());
+		f.close();
+		{
+			QWidget host;
+			PulseMotionEngine engine(nullptr, path);
+			engine.createEditor(&host);
+			engine.loadActionIntoEditor(look);
+			engine.activateDraft("PW Edit fixture");
+			const auto before = engine.actions;
+			engine.addDraftSource("New video");
+			check(engine.actions == before, "adding a source leaves saved Looks intact");
+			check(engine.editorAction()["items"].toArray().size() == 3, "only active draft gains a target");
+			auto *extra = obs_scene_find_source(scene, "New video");
+			check(extra && !obs_sceneitem_visible(extra), "new item starts hidden");
+			obs_sceneitem_set_visible(extra, true);
+			obs_sceneitem_set_order_position(extra, 1);
+			vec2 pos{127.f, 259.f};
+			obs_sceneitem_set_pos(extra, &pos);
+			obs_sceneitem_set_locked(extra, true);
+			obs_sceneitem_crop crop{6, 3, 5, 9};
+			obs_sceneitem_set_crop(extra, &crop);
+			auto verify = [&] {
+				vec2 p;
+				obs_sceneitem_get_pos(extra, &p);
+				obs_sceneitem_crop c;
+				obs_sceneitem_get_crop(extra, &c);
+				check(obs_sceneitem_visible(extra) && obs_sceneitem_locked(extra) &&
+					c.left == 6 && c.top == 3 && c.right == 5 && c.bottom == 9 &&
+					p.x == 127 && p.y == 259 && obs_sceneitem_get_order_position(extra) == 1,
+					"an unmanaged source keeps its crop, placement, visibility, lock and slot");
+			};
+			check(engine.runAction("one")["ok"].toBool(), "instant layout accepted");
+			verify();
+			check(obs_sceneitem_get_order_position(b) == 0 && obs_sceneitem_get_order_position(a) == 2,
+				"managed sources switch around the new layer");
+			check(engine.restoreLast()["ok"].toBool(), "restore after live edit");
+			verify();
+			check(obs_sceneitem_get_order_position(a) == 0 && obs_sceneitem_get_order_position(b) == 2,
+				"original order restored");
+			check(engine.runAction("two")["ok"].toBool() && engine.active, "animated layout accepted");
+			for (double t : {0., .15, .5, .75, .95, 1.}) {
+				engine.applyMovementFrame(*engine.active, t);
+				verify();
+			}
+			check(obs_sceneitem_get_order_position(b) == 0 && obs_sceneitem_get_order_position(a) == 2,
+				"animated layout ends in requested relative order");
+		}
+		obs_source_remove(obs_scene_get_source(scene));
+		obs_source_remove(sa);
+		obs_source_remove(sb);
+		obs_source_remove(sn);
+	}
 	static QJsonArray scenes(const PulseMotionEngine &engine) { return engine.sceneCatalogue(); }
 	static QJsonArray items(const PulseMotionEngine &engine, const QString &container) { return engine.itemCatalogue(container); }
 	static QJsonObject canonicalTransform(const QJsonObject &value) {return PulseMotionEngine::serialize(PulseMotionEngine::deserialize(value));}
@@ -2793,6 +2870,7 @@ int main(int argc, char **argv)
 		wizardOverlayPolicyTests();
 		std::fprintf(stderr, "Motion audit: storage preservation\n"); storageTests();
 		std::fprintf(stderr, "Motion audit: scene isolation\n"); sceneTests(); obs_wait_for_destroy_queue();
+		PulseMotionEngineTestAccess::liveEdit(); obs_wait_for_destroy_queue();
 		std::fprintf(stderr, "Motion audit: reference builder\n"); referenceBuilderTests(video); obs_wait_for_destroy_queue();
 		std::fprintf(stderr, "Motion audit: setup wizard\n"); setupBuilderTests(video); obs_wait_for_destroy_queue();
 		std::fprintf(stderr, "Motion audit: themed builder\n"); themedBuilderTests(video); obs_wait_for_destroy_queue();

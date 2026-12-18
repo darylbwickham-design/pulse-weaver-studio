@@ -1,0 +1,189 @@
+/* Exact stage sizes are 1920 × 1080 and 1080 × 1920. Coordinates match the Co-working Look. */
+#astra-frame,
+#astra-frame * {
+  box-sizing: border-box;
+}
+#astra-frame {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  color: #fff8f5;
+  font-family: 'Segoe UI',sans-serif;
+  background: radial-gradient(ellipse at 98% 62%,#3c225a,transparent 37%),radial-gradient(ellipse at 18% 110%,#392963,transparent 52%),#0c0c20;
+}
+#astra-frame canvas,
+#astra-frame .monitor,
+#astra-frame .cam,
+#astra-frame .signature,
+#astra-frame .orbital,
+#astra-frame .mark,
+#astra-frame .word,
+#astra-frame .topic,
+#astra-frame .time,
+#astra-frame .bar {
+  position: absolute;
+}
+#astra-frame canvas {
+  inset: 0;
+}
+#astra-frame .monitor,
+#astra-frame .cam {
+  border: 2px solid #b6a3fc;
+  border-radius: 10px;
+  box-shadow: 0 0 28px #7c55fb55,inset 0 0 32px #8455ff20;
+}
+#astra-frame .monitor {
+  left: 17px;
+  top: 17px;
+  width: 1578px;
+  height: 892px;
+}
+#astra-frame .cam {
+  left: 1607px;
+  top: 17px;
+  width: 296px;
+  height: 278px;
+  border-color: #ffb39e;
+  background: radial-gradient(circle at 52% 67%,#d286ac 0%,#9654a6 36%,#413277 65%,#241d4f 92%);
+  overflow: hidden;
+}
+#astra-frame .cam:after {
+  content: '';
+  position: absolute;
+  width: 130%;
+  height: 160px;
+  left: -15%;
+  bottom: -52px;
+  transform: skewY(-14deg);
+  background: repeating-linear-gradient(#ffd3b566 0 2px,transparent 2px 11px);
+}
+#astra-frame .signature {
+  left: 21px;
+  bottom: 19px;
+  width: 1878px;
+  height: 130px;
+  border-top: 1px solid #bfa4ff40;
+  display: flex;
+  align-items: center;
+}
+#astra-frame .mark {
+  left: 4px;
+  width: 114px;
+  height: 114px;
+}
+#astra-frame .word {
+  left: 140px;
+  font-size: 59px;
+  font-weight: 650;
+  letter-spacing: -2px;
+  line-height: 1.1;
+}
+#astra-frame em {
+  font-family: Georgia;
+  font-weight: 400;
+  color: var(--accent, #ffc6b1);
+}
+#astra-frame .topic {
+  left: 911px;
+  border-left: 1px solid #9d8bc677;
+  padding-left: 46px;
+  font-weight: 500;
+  font-size: 32px;
+  line-height: 1.3;
+}
+#astra-frame small {
+  display: block;
+  color: #cabaf3;
+  font: 600 16px/1.8 'Segoe UI';
+  letter-spacing: 4px;
+  text-transform: uppercase;
+}
+#astra-frame .time {
+  right: 22px;
+  font: 48px Bahnschrift,'Segoe UI';
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 1px;
+}
+#astra-frame .time small {
+  text-align: right;
+  font-size: 15px;
+}
+#astra-frame .time b {
+  font-weight: 400;
+  color: var(--clock-accent, #ffb09d);
+}
+#astra-frame .orbital {
+  width: 460px;
+  height: 460px;
+  right: -75px;
+  top: 425px;
+  animation: astra-orbit var(--orbit-time,15s) ease-in-out infinite;
+}
+#astra-frame .bar {
+  left: 1754px;
+  top: 495px;
+  width: 1px;
+  height: 96px;
+  background: linear-gradient(transparent,#f9c2a4);
+  transform: rotate(24deg);
+}
+
+/* Portrait */
+#astra-frame.portrait .monitor {
+  width: 1066px;
+  height: 604px;
+  left: 7px;
+  top: 799px;
+}
+#astra-frame.portrait .cam {
+  left: 15px;
+  top: 15px;
+  width: 1050px;
+  height: 604px;
+}
+#astra-frame.portrait .signature {
+  left: 24px;
+  width: 1032px;
+  top: 631px;
+  height: 150px;
+  border: 0;
+}
+#astra-frame.portrait .mark {
+  width: 112px;
+  height: 112px;
+}
+#astra-frame.portrait .word {
+  left: 135px;
+  font-size: 64px;
+  top: 2px;
+}
+#astra-frame.portrait .topic {
+  left: 140px;
+  top: 83px;
+  font-size: 34px;
+  padding: 0;
+  border: 0;
+  color: #ddd0ff;
+}
+#astra-frame.portrait .topic small {
+  display: none;
+}
+#astra-frame.portrait .time {
+  right: 9px;
+  font-size: 53px;
+}
+#astra-frame.portrait .orbital {
+  width: 670px;
+  height: 670px;
+  top: 1348px;
+  right: -115px;
+}
+#astra-frame.portrait .bar {
+  display: none;
+}
+#astra-frame .word, #astra-frame .topic, #astra-frame .time { white-space: nowrap; }
+#astra-frame [hidden] { display: none !important; }
+@keyframes astra-orbit {
+  50% { transform: translateY(-13px) rotate(3deg); }
+}

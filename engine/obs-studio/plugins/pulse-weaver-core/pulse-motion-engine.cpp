@@ -683,8 +683,7 @@ PulseMotionEngine::~PulseMotionEngine()
 	previewTimer.stop();
 	delete editor;
 	if (active && active->phase != "changing_stage") {
-		for (Track &track : active->tracks)
-			if (track.item) apply(track.item, track.baseline, true);
+		applyTracks(active->tracks, &Track::baseline);
 	}
 	active.reset();
 	for (quint64 id : std::as_const(hotkeys))
@@ -2293,7 +2292,7 @@ void PulseMotionEngine::addDraftSource(QString selected)
 	if (selected.isEmpty()) {
 	QInputDialog picker(editor);
 	picker.setWindowTitle("Add an existing source");
-	picker.setLabelText("Find a source for " + draftContainer + ". It starts hidden until you show it in a saved look.");
+	picker.setLabelText("Find a source for " + draftContainer + ". It starts hidden. Other Looks leave it as is until you include it.");
 	picker.setComboBoxItems(names);
 	picker.setComboBoxEditable(true);
 	picker.setOkButtonText("Add source");
@@ -2326,31 +2325,24 @@ void PulseMotionEngine::addDraftSource(QString selected)
 		if (!preserveOriginals(protection, error)) { setStatus(error, true); return; }
 	}
 	QJsonObject action = editorAction();
-	OBSSceneItem item = OBSSceneItem(motionAddSource(scene, source));
+	// Hide the new item in the same scene lock as insertion, before a live
+	// render can see it. Only the current draft opts in to controlling it.
+	struct Addition {
+		obs_source_t *source;
+		OBSSceneItem item;
+	} addition{source.Get(), {}};
+	obs_scene_atomic_update(scene, [](void *data, obs_scene_t *owner) {
+		auto &add = *static_cast<Addition *>(data);
+		add.item = OBSSceneItem(motionAddSource(owner, add.source));
+		if (add.item) obs_sceneitem_set_visible(add.item, false);
+	}, &addition);
+	const OBSSceneItem &item = addition.item;
 	if (!item) { setStatus("Could not add the source.", true); return; }
-	obs_sceneitem_set_visible(item, false);
 	QJsonArray targets = action.value("items").toArray();
-	const QJsonObject hiddenTarget{{"container", draftContainer}, {"itemId", QString::number(obs_sceneitem_get_id(item))},
-		{"source", selected}, {"transform", serialize(capture(item))}};
-	targets.append(hiddenTarget);
+	targets.append(QJsonObject{{"container", draftContainer}, {"itemId", QString::number(obs_sceneitem_get_id(item))},
+		{"source", selected}, {"sourceUuid", QString::fromUtf8(obs_source_get_uuid(source))},
+		{"transform", serialize(capture(item))}});
 	action.insert("items", targets);
-	// Existing looks must explicitly hide newly introduced layers when replayed.
-	const QJsonArray before = actions;
-	for (int index = 0; index < actions.size(); ++index) {
-		auto saved = actions[index].toObject();
-		if (saved.value("collection").toString() != motionCollection() || saved.value("kind") != "layout") continue;
-		QStringList containers{saved.value("container").toString()};
-		if (auto *selector = stageSelector()) {
-			const int row = findStage(saved.value("stage").toString());
-			if (row >= 0) containers.append(QJsonDocument::fromJson(selector->itemData(row).toString().toUtf8()).object().value("vertical").toString());
-		}
-		if (!containers.contains(draftContainer)) continue;
-		auto savedTargets = saved.value("items").toArray();
-		savedTargets.append(hiddenTarget);
-		saved.insert("items", savedTargets);
-		actions[index] = saved;
-	}
-	if (!save()) { actions = before; obs_sceneitem_remove(item); return; }
 	const QString canvas = draftContainer;
 	const qint64 id = obs_sceneitem_get_id(item);
 	obs_frontend_save();
@@ -2360,7 +2352,7 @@ void PulseMotionEngine::addDraftSource(QString selected)
 	refreshSourceChips(); syncVisualCanvas();
 	draftDirty = true;
 	if (saveButton) saveButton->setText("Save look •");
-	setStatus("Added “" + selected + "” hidden. Arrange it, show it, then save this look.");
+	setStatus("Added “" + selected + "” hidden. Choose Show and save this Look when ready. Other Looks leave it as is.");
 }
 
 void PulseMotionEngine::adaptPortrait()
@@ -2759,6 +2751,10 @@ QJsonArray PulseMotionEngine::draftSnapshot() const
 	return result;
 }
 
+namespace {
+void orderLookLayers(obs_scene_t *scene, const QHash<obs_sceneitem_t *, qint64> &orders);
+}
+
 void PulseMotionEngine::applyDraftSnapshot(const QJsonArray &snapshot)
 {
 	std::vector<std::pair<OBSSceneItem, Transform>> states;
@@ -2775,8 +2771,12 @@ void PulseMotionEngine::applyDraftSnapshot(const QJsonArray &snapshot)
 				controlled.insert(id, row.value("draftControlsSource").toBool());
 		}
 	}
-	std::sort(states.begin(), states.end(), [](const auto &a, const auto &b) { return a.second.order < b.second.order; });
-	for (auto &[item, transform] : states) apply(item, transform, true);
+	QHash<obs_sceneitem_t *, qint64> orders;
+	for (auto &[item, transform] : states) {
+		apply(item, transform, true, false);
+		orders.insert(item.Get(), transform.order);
+	}
+	orderLookLayers(draftScene, orders);
 	if (itemTree && !controlled.isEmpty()) {
 		const QSignalBlocker blocker(itemTree);
 		for (int row = 0; row < itemTree->topLevelItemCount(); ++row) {
@@ -3116,7 +3116,7 @@ void PulseMotionEngine::previewDraft(int progress)
 	rehearsal.action.insert("kind", "layout");
 	auto addPreviewTrack = [&](const QString &container, qint64 id, obs_sceneitem_t *target, obs_sceneitem_t *preview,
 				   bool controlled) {
-		if (!target || !preview) return;
+		if (!controlled || !target || !preview) return;
 		obs_source_t *source = obs_sceneitem_get_source(target);
 		const QString sourceName = QString::fromUtf8(obs_source_get_name(source));
 		OBSSceneItem live = resolveItem(container, id, sourceName, false, QString::fromUtf8(obs_source_get_uuid(source)));
@@ -3129,17 +3129,30 @@ void PulseMotionEngine::previewDraft(int progress)
 		track.item = preview;
 		track.from = capture(live);
 		previewStartTransform(container, target, id, track.from);
-		track.target = controlled ? capture(target) : track.from;
+		track.target = capture(target);
 		track.graphic = motionGraphicSwitch(sourceName, source);
 		rehearsal.tracks.push_back(track);
 	};
-	for (int row = 0; itemTree && row < itemTree->topLevelItemCount(); ++row) {
-		const auto *entry = itemTree->topLevelItem(row);
-		const qint64 id = entry->data(0, Qt::UserRole).toString().toLongLong();
-		OBSSceneItem target = draftItem(id);
-		if (!target) continue;
-		auto *preview = obs_scene_find_sceneitem_by_id(previewScene, previewIds.value(draftIds.value(id, -1), -1));
-		addPreviewTrack(draftContainer, id, target, preview, entry->checkState(0) == Qt::Checked);
+	QSet<qint64> participating;
+	if (itemTree) {
+		for (int row = 0; row < itemTree->topLevelItemCount(); ++row) {
+			const auto *entry = itemTree->topLevelItem(row);
+			if (entry->checkState(0) == Qt::Checked)
+				participating.insert(entry->data(0, Qt::UserRole).toString().toLongLong());
+		}
+	} else {
+		// A preview prepared before the layer editor exists uses the saved selection.
+		for (const auto &value : rehearsal.action.value("items").toArray()) {
+			const auto row = value.toObject();
+			if (row.value("container").toString(mainContainer) == draftContainer)
+				participating.insert(row.value("itemId").toString().toLongLong());
+		}
+	}
+	for (auto *target : motionItems(draftScene)) {
+		const qint64 draftId = obs_sceneitem_get_id(target);
+		const qint64 id = draftIds.key(draftId, -1);
+		auto *preview = obs_scene_find_sceneitem_by_id(previewScene, previewIds.value(draftId, -1));
+		addPreviewTrack(draftContainer, id, target, preview, participating.contains(id));
 	}
 	for (auto it = pairedPreviews.cbegin(); it != pairedPreviews.cend(); ++it) {
 		const auto targetDraft = parkedDrafts.value(it.key());
@@ -3154,7 +3167,7 @@ void PulseMotionEngine::previewDraft(int progress)
 	std::stable_sort(rehearsal.tracks.begin(), rehearsal.tracks.end(), [](const Track &a, const Track &b) {
 		return a.from.order < b.from.order;
 	});
-	for (const Track &track : rehearsal.tracks) {
+	for (Track &track : rehearsal.tracks) {
 		const float width = float(obs_source_get_width(obs_scene_get_source(obs_sceneitem_get_scene(track.item))));
 		const float height = float(obs_source_get_height(obs_scene_get_source(obs_sceneitem_get_scene(track.item))));
 		Transform start = track.graphic ? track.from :
@@ -3164,8 +3177,9 @@ void PulseMotionEngine::previewDraft(int progress)
 			start.visible = track.from.visible || track.target.visible;
 			if (!track.from.visible && track.target.visible) start.order = track.target.order;
 		}
-		apply(track.item, start, true);
+		track.baseline = start;
 	}
+	applyTracks(rehearsal.tracks, &Track::baseline);
 	prepareCoveragePairs(rehearsal);
 	applyMovementFrame(rehearsal, progress / 100.0);
 	syncVisualCanvas();
@@ -5185,7 +5199,59 @@ PulseMotionEngine::Transform PulseMotionEngine::reflowFrame(const Track &track, 
 	return frame;
 }
 
-void PulseMotionEngine::apply(obs_sceneitem_t *item, const Transform &value, bool finalFrame)
+namespace {
+// Permute only the current slots belonging to this Look. Saved absolute
+// indices predate sources inserted between the controlled layers.
+void orderLookLayers(obs_scene_t *scene, const QHash<obs_sceneitem_t *, qint64> &orders)
+{
+	if (!scene || orders.size() < 2) return;
+	auto stack = motionItems(scene);
+	std::vector<obs_sceneitem_t *> selected;
+	for (auto *item : stack)
+		if (orders.contains(item)) selected.push_back(item);
+	std::stable_sort(selected.begin(), selected.end(), [&](auto *a, auto *b) {
+		return orders.value(a) < orders.value(b);
+	});
+	auto next = selected.begin();
+	for (auto &item : stack)
+		if (orders.contains(item)) item = *next++;
+	obs_scene_reorder_items(scene, stack.data(), stack.size());
+}
+}
+
+void PulseMotionEngine::applyTracks(const std::vector<Track> &tracks, Transform Track::*frame)
+{
+	QHash<obs_scene_t *, QHash<obs_sceneitem_t *, qint64>> orders;
+	for (const Track &track : tracks) {
+		if (!track.item) continue;
+		obs_scene_t *scene = obs_sceneitem_get_scene(track.item);
+		if (!scene) continue;
+		const Transform &value = track.*frame;
+		apply(track.item, value, true, false);
+		orders[scene].insert(track.item.Get(), value.order);
+	}
+	for (auto it = orders.cbegin(); it != orders.cend(); ++it)
+		orderLookLayers(it.key(), it.value());
+}
+
+void PulseMotionEngine::moveInLook(const Execution &execution, obs_sceneitem_t *item, int order)
+{
+	obs_scene_t *scene = obs_sceneitem_get_scene(item);
+	if (!scene) return;
+	const int current = obs_sceneitem_get_order_position(item);
+	if (current == order) return;
+	QHash<obs_sceneitem_t *, qint64> orders;
+	for (const Track &track : execution.tracks) {
+		if (!track.item || obs_sceneitem_get_scene(track.item) != scene) continue;
+		const int position = obs_sceneitem_get_order_position(track.item);
+		// Include the destination when moving up or down past another layer.
+		orders.insert(track.item.Get(), qint64(position) * 2);
+	}
+	orders.insert(item, qint64(order) * 2 + (current < order ? 1 : -1));
+	orderLookLayers(scene, orders);
+}
+
+void PulseMotionEngine::apply(obs_sceneitem_t *item, const Transform &value, bool finalFrame, bool setOrder)
 {
 	if (!item) return;
 	obs_sceneitem_defer_update_begin(item);
@@ -5201,7 +5267,7 @@ void PulseMotionEngine::apply(obs_sceneitem_t *item, const Transform &value, boo
 	obs_sceneitem_set_bounds(item, &value.bounds);
 	obs_sceneitem_set_alignment(item, value.alignment);
 	if (finalFrame) {
-		obs_sceneitem_set_order_position(item, value.order);
+		if (setOrder) obs_sceneitem_set_order_position(item, value.order);
 		if (value.visible) obs_sceneitem_set_visible(item, true);
 		obs_sceneitem_set_locked(item, value.locked);
 	}
@@ -5783,7 +5849,7 @@ QJsonObject PulseMotionEngine::runAction(const QString &idOrName, const QString 
 		active->clock.start();
 		// The destination scenes are still off air. Load the requested look into
 		// them now so the stinger reveals the finished composition at its cut.
-		for (Track &track : active->tracks) apply(track.item, track.target, true);
+		applyTracks(active->tracks, &Track::target);
 		active->preloadedStage = true;
 		switchStage(targetStage);
 		stageTimer.start(stageReadinessDelay(action));
@@ -5846,7 +5912,7 @@ void PulseMotionEngine::beginAfterStage()
 		apply(track.item, usesReflow(active->action) ?
 			reflowFrame(track, 0.0, width, height) : transitionFrame(track.from, track.target, 0.0, width));
 		if (active->action.value("kind") == "layout" && !track.from.visible && track.target.visible)
-			obs_sceneitem_set_order_position(track.item, track.target.order);
+			moveInLook(*active, track.item, track.target.order);
 		obs_sceneitem_set_visible(track.item, track.from.visible || track.target.visible);
 	}
 	if (active->action.value("kind") == "layout") prepareCoveragePairs(*active);
@@ -5854,7 +5920,6 @@ void PulseMotionEngine::beginAfterStage()
 	emitEvent("motion_state", {{"state", "running"}, {"executionId", active->id},
 		{"action", active->action.value("id")}, {"name", active->action.value("name")}, {"stage", activeStageName()}});
 	if (active->durationMs <= 0) {
-		for (Track &track : active->tracks) apply(track.item, track.target, true);
 		finishMove();
 	} else {
 		animationTimer.start();
@@ -5863,6 +5928,10 @@ void PulseMotionEngine::beginAfterStage()
 
 void PulseMotionEngine::applyMovementFrame(Execution &execution, double progress)
 {
+	if (progress >= 1.0) {
+		applyTracks(execution.tracks, &Track::target);
+		return;
+	}
 	std::vector<bool> covered(execution.tracks.size(), false);
 	if (!execution.restoring)
 		for (const Execution::CoveragePair &pair : execution.coveragePairs)
@@ -5871,10 +5940,10 @@ void PulseMotionEngine::applyMovementFrame(Execution &execution, double progress
 		// Hide old artwork before revealing the new full-canvas graphics.
 		for (Track &track : execution.tracks)
 			if (track.graphic && track.from.visible && !track.target.visible)
-				apply(track.item, track.target, true);
+				apply(track.item, track.target, true, false);
 		for (Track &track : execution.tracks)
 			if (track.graphic && !track.from.visible && track.target.visible)
-				apply(track.item, track.target, true);
+				apply(track.item, track.target, true, false);
 		execution.graphicCommitted = true;
 	}
 	if (!execution.restoring && !execution.orderCommitted && progress >= 0.6) {
@@ -5882,25 +5951,16 @@ void PulseMotionEngine::applyMovementFrame(Execution &execution, double progress
 		// Incoming sources were prepared off canvas before their first visible frame.
 		for (Track &track : execution.tracks)
 			if (!covered[&track - execution.tracks.data()] && track.from.visible && track.target.visible)
-				obs_sceneitem_set_order_position(track.item, track.target.order);
+				moveInLook(execution, track.item, track.target.order);
 		execution.orderCommitted = true;
 	}
 	if (usesReflow(execution.action)) {
-		if (progress >= 1.0) {
-			std::vector<Track *> ordered;
-			for (Track &track : execution.tracks) ordered.push_back(&track);
-			std::stable_sort(ordered.begin(), ordered.end(), [](const Track *left, const Track *right) {
-				return left->target.order < right->target.order;
-			});
-			for (Track *track : ordered) apply(track->item, track->target, true);
-			return;
-		}
 		for (Execution::CoveragePair &pair : execution.coveragePairs) {
 			if (execution.restoring) break;
 			Track &incoming=execution.tracks[pair.incoming], &outgoing=execution.tracks[pair.outgoing];
 			obs_source_t *enterSource=obs_sceneitem_get_source(incoming.item), *leaveSource=obs_sceneitem_get_source(outgoing.item);
-			auto setOrder=[](obs_sceneitem_t *item,int order) {
-				if(obs_sceneitem_get_order_position(item)!=order)obs_sceneitem_set_order_position(item,order);
+			auto setOrder=[&execution](obs_sceneitem_t *item,int order) {
+				if(obs_sceneitem_get_order_position(item)!=order)moveInLook(execution, item,order);
 			};
 			auto enterAboveLeaving=[&] {
 				const int leavingOrder=obs_sceneitem_get_order_position(outgoing.item);
@@ -5987,8 +6047,8 @@ void PulseMotionEngine::applyMovementFrame(Execution &execution, double progress
 					insetStart.bounds = {1.0f, 1.0f};
 					leaveFrame = interpolate(insetStart, outgoing.target, (progress - 0.5) * 2.0);
 					if (!pair.orderCommitted) {
-						obs_sceneitem_set_order_position(incoming.item, incoming.target.order);
-						obs_sceneitem_set_order_position(outgoing.item, outgoing.target.order);
+						moveInLook(execution, incoming.item, incoming.target.order);
+						moveInLook(execution, outgoing.item, outgoing.target.order);
 						pair.orderCommitted = true;
 					}
 				}
@@ -6003,8 +6063,8 @@ void PulseMotionEngine::applyMovementFrame(Execution &execution, double progress
 				enterFrame = interpolate(incoming.from, incoming.target, cameraProgress);
 				leaveFrame = interpolate(outgoing.from, outgoing.target, contentProgress);
 				if (progress > 0.0 && progress < 1.0 && !pair.orderCommitted) {
-					obs_sceneitem_set_order_position(outgoing.item, std::min(incoming.from.order, outgoing.from.order));
-					obs_sceneitem_set_order_position(incoming.item, std::max(incoming.from.order, outgoing.from.order));
+					moveInLook(execution, outgoing.item, std::min(incoming.from.order, outgoing.from.order));
+					moveInLook(execution, incoming.item, std::max(incoming.from.order, outgoing.from.order));
 					pair.orderCommitted = true;
 				}
 			} else {
@@ -6065,10 +6125,12 @@ void PulseMotionEngine::tick()
 	if (active->phase != "moving" && active->phase != "restoring") return;
 	const double progress = active->durationMs <= 0 ? 1.0 :
 		std::min(1.0, double(active->clock.elapsed()) / double(active->durationMs));
-	applyMovementFrame(*active, progress);
-	if (progress < 1.0) return;
+	if (progress < 1.0) {
+		applyMovementFrame(*active, progress);
+		return;
+	}
 	if (active->phase == "restoring") {
-		for (Track &track : active->tracks) apply(track.item, track.baseline, true);
+		applyTracks(active->tracks, &Track::baseline);
 		complete(true, "Original source state restored.");
 	} else {
 		finishMove();
@@ -6078,7 +6140,7 @@ void PulseMotionEngine::tick()
 void PulseMotionEngine::finishMove()
 {
 	if (!active) return;
-	for (Track &track : active->tracks) apply(track.item, track.target, true);
+	applyTracks(active->tracks, &Track::target);
 	if (active->action.value("kind") == "punch" && active->action.value("restore").toBool(true)) {
 		active->phase = "holding";
 		active->holdUntil = std::max(active->holdUntil,
@@ -6108,7 +6170,7 @@ void PulseMotionEngine::beginRestore(const QString &reason, bool operatorRequest
 	std::stable_sort(active->tracks.begin(), active->tracks.end(), [](const auto &a, const auto &b) { return a.target.order < b.target.order; });
 	setStatus(reason + ". Restoring…");
 	if (active->durationMs <= 0) {
-		for (Track &track : active->tracks) apply(track.item, track.baseline, true);
+		applyTracks(active->tracks, &Track::baseline);
 		complete(true, "Original source state restored.");
 	} else if (!animationTimer.isActive()) {
 		animationTimer.start();
@@ -6121,7 +6183,7 @@ void PulseMotionEngine::complete(bool ok, const QString &message, bool reachedLa
 	animationTimer.stop();
 	stageTimer.stop();
 	if (!ok && active->preloadedStage && active->phase == "changing_stage")
-		for (Track &track : active->tracks) apply(track.item, track.baseline, true);
+		applyTracks(active->tracks, &Track::baseline);
 	const QString executionId = active->id;
 	const QString actionId = active->action.value("id").toString();
 	const QString name = active->action.value("name").toString();
@@ -6163,7 +6225,7 @@ QJsonObject PulseMotionEngine::stopAction(const QString &executionId, bool resto
 		if (active->phase == "changing_stage") {
 			const QString id = active->id;
 			if (active->preloadedStage)
-				for (Track &track : active->tracks) apply(track.item, track.baseline, true);
+				applyTracks(active->tracks, &Track::baseline);
 			complete(true, "Motion stopped before source movement began.");
 			return {{"ok", true}, {"accepted", true}, {"executionId", id},
 				{"message", "Motion stopped before source movement began."}};
@@ -6192,9 +6254,10 @@ QJsonObject PulseMotionEngine::restoreLast()
 	for (Track &track : lastRestore) {
 		OBSSceneItem item = resolveItem(track.container, track.itemId, track.sourceName, false, track.sourceUuid);
 		if (!item) continue;
-		apply(item, track.baseline, true);
+		track.item = item;
 		++restored;
 	}
+	applyTracks(lastRestore, &Track::baseline);
 	lastRestore.clear();
 	if (restored) {
 		setAppliedLook({});
@@ -6212,7 +6275,7 @@ void PulseMotionEngine::cancelForManualStageChange()
 	if (active->phase == "changing_stage") {
 		const QString name = active->action.value("name").toString();
 		if (active->preloadedStage)
-			for (Track &track : active->tracks) apply(track.item, track.baseline, true);
+			applyTracks(active->tracks, &Track::baseline);
 		active.reset();
 		stageTimer.stop();
 		setStatus("“" + name + "” was cancelled because you changed Stage.");
@@ -6233,8 +6296,7 @@ void PulseMotionEngine::frontendEvent(obs_frontend_event event)
 		stageTimer.stop();
 		previewTimer.stop();
 		if (active && event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING)
-			for (Track &track : active->tracks)
-				if (track.item) apply(track.item, track.baseline, true);
+			applyTracks(active->tracks, &Track::baseline);
 		active.reset();
 		lastRestore.clear();
 		setAppliedLook({});

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Astra • Preview</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#0d0d1d; color:#fff5ef; font:16px "Segoe UI",sans-serif; padding:2vw 4vw; max-width:calc(202vh - 300px); min-width:min(760px,100%); margin:auto }
+header { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #38354d; padding-bottom:20px; gap:16px; flex-wrap:wrap }
+h1 { font-size:clamp(26px,3vw,46px); margin:0; font-weight:600; letter-spacing:-1px }
+em { font:italic 1em Georgia; color:#ffc6b1 }
+small { letter-spacing:2px; color:#c6b4f8; font-size:13px; font-weight:600 }
+button { font:inherit; padding:10px 18px; background:#daccff; border:0; border-radius:7px; color:#211832; cursor:pointer }
+button:hover { background:#ffc6b1 }
+main { display:grid; grid-template-columns:1fr .31640625fr; gap:2.8vw; margin-top:22px }
+section { min-width:0 }
+p { line-height:1.5; color:#d3cee2 }
+.stage { position:relative; margin-top:12px; aspect-ratio:16/9; overflow:hidden; outline:1px solid #474062; background:#18192b }
+.tall { aspect-ratio:9/16 }
+iframe { position:absolute; inset:0; border:0; transform-origin:0 0 }
+@media(max-width:760px) { main{grid-template-columns:1fr} section+section {width:68%} }
+</style>
+<header><h1>Co-working <em>with Astra</em></h1><button type="button">Reload preview</button></header>
+<main>
+<section><small>LANDSCAPE　1920 × 1080</small><div class="stage"><iframe title="Landscape" width="1920" height="1080" sandbox="allow-scripts" src="frame.html"></iframe></div></section>
+<section><small>PORTRAIT　1080 × 1920</small><div class="stage tall"><iframe title="Portrait" width="1080" height="1920" sandbox="allow-scripts" src="frame.html"></iframe></div></section>
+</main>
+<p>Private preview of the background. Pulse Weaver adds the screen, camera, chat and alerts separately.</p>
+<script>
+for (const frame of document.querySelectorAll('iframe')) {
+  new ResizeObserver(() => {
+    frame.style.transform = 'scale(' + frame.parentElement.getBoundingClientRect().width / Number(frame.width) + ')';
+  }).observe(frame.parentElement);
+}
+document.querySelector('button').onclick = () => {
+  for (const frame of document.querySelectorAll('iframe')) frame.src = 'frame.html?v=' + Date.now();
+};
+</script></html>

@@ -1,0 +1,78 @@
+{
+  "title": {
+    "order": 1,
+    "label": "Title",
+    "type": "input",
+    "value": "Co-working"
+  },
+  "byline": {
+    "order": 2,
+    "label": "Italic title",
+    "type": "input",
+    "value": "with Astra"
+  },
+  "topicLabel": {
+    "order": 3,
+    "label": "Topic label",
+    "type": "input",
+    "value": "On the desk"
+  },
+  "topic": {
+    "order": 4,
+    "label": "Topic",
+    "type": "input",
+    "value": "Building stream overlays"
+  },
+  "clockLabel": {
+    "order": 5,
+    "label": "Clock label",
+    "type": "input",
+    "value": "Local time"
+  },
+  "showClock": {
+    "order": 6,
+    "label": "Show clock",
+    "type": "checkbox",
+    "value": true
+  },
+  "accent": {
+    "order": 7,
+    "label": "Title accent",
+    "type": "color",
+    "value": "#ffc6b1"
+  },
+  "clockAccent": {
+    "order": 8,
+    "label": "Clock accent",
+    "type": "color",
+    "value": "#ffb09d"
+  },
+  "orbitSeconds": {
+    "order": 9,
+    "label": "Orbit duration in seconds",
+    "type": "slider",
+    "value": 15,
+    "options": {
+      "min": 4,
+      "max": 120,
+      "step": 1
+    }
+  },
+  "animate": {
+    "order": 10,
+    "label": "Animate the planet",
+    "type": "checkbox",
+    "value": true
+  },
+  "starSeed": {
+    "order": 11,
+    "label": "Star pattern seed",
+    "type": "slider",
+    "value": 842,
+    "options": {
+      "min": 1,
+      "max": 10000,
+      "step": 1
+    }
+  }
+}
