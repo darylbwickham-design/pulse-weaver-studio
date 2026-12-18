@@ -615,12 +615,26 @@ void BrowserClient::OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, 
 	if (frame->IsMain() && bs->css.length()) {
 		std::string uriEncodedCSS = CefURIEncode(bs->css, false).ToString();
 
-		std::string script;
-		script += "const obsCSS = document.createElement('style');";
-		script += "obsCSS.appendChild(document.createTextNode("
-			  "decodeURIComponent(\"" +
-			  uriEncodedCSS + "\")));";
-		script += "document.querySelector('head').appendChild(obsCSS);";
+		// A reload can report load completion more than once in the same document.
+		// Keep variables local and reuse the style owned by this browser source.
+		const std::string script = R"JS((() => {
+			const apply = () => {
+				const parent = document.head || document.documentElement;
+				if (!parent || parent.namespaceURI !== 'http://www.w3.org/1999/xhtml') return;
+				let style = document.querySelector('style[data-obs-browser-source-css]');
+				if (!style) {
+					style = document.createElement('style');
+					style.setAttribute('data-obs-browser-source-css', '');
+					parent.appendChild(style);
+				}
+				style.textContent = decodeURIComponent(")JS" + uriEncodedCSS + R"JS(");
+			};
+			if (!document.head && document.readyState === 'loading') {
+				document.addEventListener('DOMContentLoaded', apply, { once: true });
+			} else {
+				apply();
+			}
+		})();)JS";
 
 		frame->ExecuteJavaScript(script, "", 0);
 	}
